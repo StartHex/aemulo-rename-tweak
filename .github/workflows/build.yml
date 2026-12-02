@@ -69,7 +69,7 @@ jobs:
           test -n "$BIN"
           cp "$BIN" out/AemuloRename.dylib
           file out/AemuloRename.dylib
-          if file out/AemuloRename.dylib | grep -q 'Mach-O dynamically linked shared library'; then
+          if file out/AemuloRename.dylib | grep -q 'Mach-O.*dynamically linked shared library'; then
             echo "OK: MH_DYLIB confirmed"
           else
             echo "FATAL: not a Mach-O dylib"
