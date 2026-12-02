@@ -45,7 +45,7 @@ jobs:
             make -C /tmp/ldid -j4
             sudo make -C /tmp/ldid install PREFIX=/usr
           fi
-          ldid -V
+          echo "ldid at: $(command -v ldid)"
 
       - name: Build
         run: |
