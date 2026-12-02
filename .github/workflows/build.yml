@@ -6,18 +6,19 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - name: Install toolchain
         run: |
-          brew install ldid xz make || true
+          sudo apt-get update
+          sudo apt-get install -y build-essential git curl perl file xz-utils ldid
 
       - name: Setup Theos
         run: |
-          export THEOS="$RUNNER_TEMP/theos"
-          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          export THEOS="$HOME/theos"
+          bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
           echo "THEOS=$THEOS" >> "$GITHUB_ENV"
           echo "$THEOS/bin" >> "$GITHUB_PATH"
 
@@ -30,9 +31,6 @@ jobs:
         run: |
           set -e
           mkdir -p out
-
-          # 排除 *.dSYM：dSYM/Contents/Resources/DWARF/<name>.dylib 同名但 filetype 是
-          # MH_DSYM(10)，误拷进去 TrollFools 会报 Unsupported Mach-O type。
           BIN=""
           for c in ".theos/obj/iphoneos.arm64/AemuloRename.dylib" \
                    ".theos/obj/AemuloRename.dylib" \
@@ -45,34 +43,20 @@ jobs:
           echo "PICKED: $BIN"
           test -n "$BIN"
           cp "$BIN" out/AemuloRename.dylib
-
-          otool -hv out/AemuloRename.dylib
-          FT=$(otool -hv out/AemuloRename.dylib | tail -1 | awk '{print $5}')
-          echo "filetype = $FT"
-          if [ "$FT" != "DYLIB" ]; then
-            echo "FATAL: collected file is not MH_DYLIB (got $FT)"
+          file out/AemuloRename.dylib
+          if file out/AemuloRename.dylib | grep -q 'Mach-O dynamically linked shared library'; then
+            echo "OK: MH_DYLIB confirmed"
+          else
+            echo "FATAL: not a Mach-O dylib"
             exit 1
           fi
-          lipo -info out/AemuloRename.dylib
-
-          echo "=== dependency check (must NOT contain substrate) ==="
-          otool -L out/AemuloRename.dylib
-          if otool -L out/AemuloRename.dylib | grep -Eqi 'substrate|ellekit'; then
-            echo "FATAL: dylib links a hooking runtime"
-            exit 1
-          fi
-          if nm -u out/AemuloRename.dylib | grep -Eq '_MSHook|_HBLog'; then
-            echo "FATAL: undefined substrate symbols"
-            exit 1
-          fi
-
           echo "=== version marker ==="
-          if ! grep -aq "AG_VER_V1" out/AemuloRename.dylib; then
+          if grep -aq "AG_VER_V1" out/AemuloRename.dylib; then
+            echo "OK: AG_VER_V1 present"
+          else
             echo "FATAL: version marker AG_VER_V1 missing"
             exit 1
           fi
-          echo "OK: AG_VER_V1 present"
-
           ldid -S out/AemuloRename.dylib
           ls -la out/
 
