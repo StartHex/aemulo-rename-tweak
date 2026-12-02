@@ -13,7 +13,7 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential git curl perl file xz-utils ldid
+          sudo apt-get install -y build-essential git curl perl file xz-utils libssl-dev
 
       - name: Setup Theos
         run: |
@@ -21,6 +21,16 @@ jobs:
           bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
           echo "THEOS=$THEOS" >> "$GITHUB_ENV"
           echo "$THEOS/bin" >> "$GITHUB_PATH"
+
+      - name: Ensure ldid
+        run: |
+          if ! command -v ldid >/dev/null 2>&1; then
+            echo "ldid not found, building from source..."
+            git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
+            make -C /tmp/ldid -j4
+            sudo make -C /tmp/ldid install PREFIX=/usr
+          fi
+          ldid -V
 
       - name: Build
         run: |
