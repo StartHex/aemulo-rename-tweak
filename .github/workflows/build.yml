@@ -18,7 +18,22 @@ jobs:
       - name: Setup Theos
         run: |
           export THEOS="$HOME/theos"
-          bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
+          if [ ! -d "$THEOS/.git" ]; then
+            git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          fi
+          if [ ! -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
+            git clone --depth 1 --filter=blob:none https://github.com/theos/sdks.git /tmp/theos-sdks
+            git -C /tmp/theos-sdks sparse-checkout set --no-cone '/iPhoneOS*.sdk/*'
+            mkdir -p "$THEOS/sdks"
+            cp -r /tmp/theos-sdks/iPhoneOS*.sdk "$THEOS/sdks/"
+            ls "$THEOS/sdks/"
+          fi
+          for i in 1 2 3; do
+            if bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"; then break; fi
+            echo "install-theos attempt $i failed, retrying in 10s..."
+            sleep 10
+          done
+          test -x "$THEOS/bin/logos.pl" || { echo "FATAL: theos bin missing"; exit 1; }
           echo "THEOS=$THEOS" >> "$GITHUB_ENV"
           echo "$THEOS/bin" >> "$GITHUB_PATH"
 
