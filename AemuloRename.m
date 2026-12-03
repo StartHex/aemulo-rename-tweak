@@ -612,7 +612,17 @@ static void AGMySetDelegate(id self, SEL _cmd, id delegate) {
         if (!delegate) return;
         SEL sel = @selector(application:openURL:options:);
         Method m = class_getInstanceMethod([delegate class], sel);
-        if (m) AGOrigOpenURLIMP = method_setImplementation(m, (IMP)AGMyOpenURL);
+        if (m) {
+            // 应用自己实现了 openURL：替换并在我们的 host 处理完后回放原逻辑
+            AGOrigOpenURLIMP = method_getImplementation(m);
+            method_setImplementation(m, (IMP)AGMyOpenURL);
+        } else {
+            // v6 关键修复：应用完全没实现 openURL 处理。
+            // 注册 scheme 后系统送 URL 动作过来，UIKit 找不到任何处理者
+            // 直接抛 NSInternalInconsistencyException → 闪退（两份 .ips 证实）。
+            // 给 delegate 类补一个处理方法，既是崩溃修复，也让 URL 路由真正生效。
+            class_addMethod([delegate class], sel, (IMP)AGMyOpenURL, "B@:@@@");
+        }
         // v3：挂 Quick Action 分发（长按图标触发模拟/诊断，无需注册 scheme）
         AGHookShortcutOnDelegate(delegate);
     });
