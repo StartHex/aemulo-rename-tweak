@@ -15,7 +15,6 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <sqlite3.h>
-#import <dlfcn.h>
 
 // 前向声明（v2 各函数与入口类被列表页提前引用）
 @interface AGRenamEntry : NSObject
@@ -28,8 +27,6 @@ static void AGHud(NSString *msg);
 // v3 前向声明
 static void AGHookShortcutOnDelegate(id delegate);
 static void AGRefreshQuickActions(void);
-static void AGTryRegisterURLScheme(void);
-static NSString *AGSchemeRegResult;   // 自动注册结果，diag 里展示
 
 // 版本标记：CI 用它做硬断言，认版本别认文件大小
 static NSString *const kAGVer = @"AG_VER_V1";
@@ -411,7 +408,6 @@ static void AGDiag(void) {
         }
         UIViewController *top = AGTopViewController();
         [out appendFormat:@"Top VC: %@\n", NSStringFromClass([top class])];
-        [out appendFormat:@"自动注册: %@\n", AGSchemeRegResult ?: @"(未尝试)"];
         AGDumpNavButtons(top, out);
         UIView *root = top.view ?: UIApplication.sharedApplication.keyWindow.rootViewController.view;
         int count = 0;
@@ -441,6 +437,18 @@ static UITableView *AGFindTableView(UIView *v) {
     return nil;
 }
 
+// 收集视图树里所有 UILabel 文本（自定义 cell 的 textLabel 是 nil，只能这么拿）
+static void AGCollectLabels(UIView *v, NSMutableString *out) {
+    if ([v isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)v).text;
+        if (t.length) {
+            [out appendString:t];
+            [out appendString:@" "];
+        }
+    }
+    for (UIView *s in v.subviews) AGCollectLabels(s, out);
+}
+
 // 遍历首页列表数据源，找到名字匹配的卡片行并触发 didSelectRow（进入详情页）
 static BOOL AGSelectTagRow(UIViewController *home, NSString *name) {
     UITableView *tv = nil;
@@ -466,8 +474,10 @@ static BOOL AGSelectTagRow(UIViewController *home, NSString *name) {
             NSIndexPath *ip = [NSIndexPath indexPathForRow:r inSection:s];
             UITableViewCell *cell = [(id)ds tableView:tv cellForRowAtIndexPath:ip];
             if (!cell) continue;
-            NSString *t = [NSString stringWithFormat:@"%@ %@",
+            // 自定义 cell：把整棵子树的 UILabel 文本拼起来再匹配
+            NSMutableString *t = [NSMutableString stringWithFormat:@"%@ %@",
                 cell.textLabel.text ?: @"", cell.detailTextLabel.text ?: @""];
+            AGCollectLabels(cell.contentView, t);
             if (name.length ? [t localizedCaseInsensitiveContainsString:name] : t.length) {
                 [(id)tv.delegate tableView:tv didSelectRowAtIndexPath:ip];
                 return YES;
@@ -529,13 +539,19 @@ static void AGEmulateFlow(NSString *name, int remaining) {
         }
         return;
     }
-    if (AGSelectTagRow(home, name)) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ AGTapEmulate(name, 15); });
-    } else {
-        AGHud([NSString stringWithFormat:@"首页没找到「%@」", name]);
-        AGDiag();   // 列表结构诊断进剪贴板
+    // 数据源可能异步加载，多试几轮（每轮 0.6s，最多约 12 次）
+    if (!AGSelectTagRow(home, name)) {
+        if (remaining > 0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ AGEmulateFlow(name, remaining - 1); });
+        } else {
+            AGHud([NSString stringWithFormat:@"首页没找到「%@」", name]);
+            AGDiag();   // 列表结构诊断进剪贴板
+        }
+        return;
     }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ AGTapEmulate(name, 15); });
 }
 
 #pragma mark - v2: URL 路由（拦截 application:openURL:options:）
@@ -690,74 +706,6 @@ static void AGHookShortcutOnDelegate(id delegate) {
     }
 }
 
-// 尽力自动注册 aemuloag scheme：备份 Info.plist → 加 CFBundleURLTypes +
-// LSApplicationQueriesSchemes → 原子写回 → LSApplicationWorkspace 重新注册。
-// 任一步失败都不影响应用本体（备份留在 Info.plist.agbak）。
-static void AGTryRegisterURLScheme(void) {
-    if (!AGSchemeRegResult) AGSchemeRegResult = @"(未尝试)";
-    @try {
-        NSString *path = [[[NSBundle mainBundle] bundlePath]
-                          stringByAppendingPathComponent:@"Info.plist"];
-        NSMutableDictionary *info =
-            [NSMutableDictionary dictionaryWithContentsOfFile:path];
-        if (!info) { AGSchemeRegResult = @"Info.plist 读取失败"; return; }
-
-        // 已经注册过就直接跳过
-        for (NSDictionary *t in info[@"CFBundleURLTypes"] ?: @[]) {
-            if ([t[@"CFBundleURLSchemes"] containsObject:@"aemuloag"]) {
-                AGSchemeRegResult = @"scheme 已注册";
-                return;
-            }
-        }
-
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSString *bak = [path stringByAppendingString:@".agbak"];
-        [fm removeItemAtPath:bak error:NULL];
-        if (![fm copyItemAtPath:path toPath:bak error:NULL]) {
-            AGSchemeRegResult = @"bundle 备份失败（沙盒限制），改用长按图标 Quick Action";
-            return;
-        }
-
-        NSMutableArray *types =
-            [info[@"CFBundleURLTypes"] mutableCopy] ?: [NSMutableArray array];
-        NSMutableDictionary *e = [NSMutableDictionary dictionary];
-        e[@"CFBundleURLName"] = @"com.amywhile.aemulo.ag";
-        e[@"CFBundleURLSchemes"] = @[@"aemuloag"];
-        [types addObject:e];
-        info[@"CFBundleURLTypes"] = types;
-        // canOpenURL 要求调用方声明待查询 scheme，一并加上方便后续验证
-        NSMutableArray *q =
-            [info[@"LSApplicationQueriesSchemes"] mutableCopy] ?: [NSMutableArray array];
-        if (![q containsObject:@"aemuloag"]) [q addObject:@"aemuloag"];
-        info[@"LSApplicationQueriesSchemes"] = q;
-
-        if (![info writeToFile:path atomically:YES]) {
-            AGSchemeRegResult = @"Info.plist 写入失败（沙盒限制），改用长按图标 Quick Action";
-            return;
-        }
-
-        // 让 LaunchServices 重新注册本应用（TrollStore 应用无沙盒时通常能成）
-        dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices",
-               RTLD_LAZY);
-        BOOL regOK = NO;
-        Class LSWS = NSClassFromString(@"LSApplicationWorkspace");
-        if (LSWS) {
-            SEL d = NSSelectorFromString(@"defaultWorkspace");
-            if ([LSWS respondsToSelector:d])
-                regOK = ((BOOL (*)(id, SEL, id))objc_msgSend)
-                    (((id (*)(id, SEL))objc_msgSend)(LSWS, d),
-                     NSSelectorFromString(@"registerApplication:"),
-                     [NSURL fileURLWithPath:[[NSBundle mainBundle] bundlePath]]);
-        }
-        AGSchemeRegResult = regOK
-            ? @"已写入并注册，重开 App 后 Safari 输入 aemuloag://diag 验证"
-            : @"Info.plist 已写入，LS 注册未确认——注销或重启设备后生效，"
-              "无效就用 Filza 恢复 .agbak 再手动加";
-    } @catch (NSException *e) {
-        AGSchemeRegResult = [NSString stringWithFormat:@"注册异常: %@", e.reason ?: @""];
-    }
-}
-
 
 #pragma mark - swizzle（改名入口）
 
@@ -836,10 +784,4 @@ static void AGInit(void) {
         AGOrigSetDelegate = (void (*)(id, SEL, id))method_getImplementation(m3);
         method_setImplementation(m3, (IMP)AGMySetDelegate);
     }
-
-    // v3：自动注册 aemuloag scheme（备份后写入，失败不影响应用）。
-    // 延后 2 秒跑，避开 App 冷启动高峰。
-    AGSchemeRegResult = @"(未尝试)";
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ AGTryRegisterURLScheme(); });
 }
