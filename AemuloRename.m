@@ -154,10 +154,15 @@ static BOOL AGRenameCard(NSString *dbPath, NSString *table, NSString *uuid, NSSt
     [rc addTarget:self action:@selector(reload) forControlEvents:UIControlEventValueChanged];
     self.refreshControl = rc;
 
-    self.navigationItem.rightBarButtonItem =
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithTitle:@"诊断"
+                                         style:UIBarButtonItemStylePlain
+                                        target:[AGRenamEntry shared]
+                                        action:@selector(runDiag)],
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
                                                       target:self
-                                                      action:@selector(done)];
+                                                      action:@selector(done)],
+    ];
     [self reload];
 }
 
@@ -253,6 +258,7 @@ static BOOL AGRenameCard(NSString *dbPath, NSString *table, NSString *uuid, NSSt
 @interface AGRenamEntry : NSObject
 + (instancetype)shared;
 - (void)open;
+- (void)runDiag;
 - (void)handleLongPress:(UILongPressGestureRecognizer *)g;
 @end
 
@@ -303,9 +309,271 @@ static UIViewController *AGTopViewController(void) {
     if (g.state == UIGestureRecognizerStateBegan) [self open];
 }
 
+- (void)runDiag {
+    AGDiag();
+}
+
 @end
 
-#pragma mark - swizzle
+#pragma mark - v2: HUD 提示
+
+static void AGHud(NSString *msg) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *window = UIApplication.sharedApplication.keyWindow;
+        if (!window) return;
+        CGFloat cw = window.bounds.size.width - 40;
+        UILabel *lbl = [[UILabel alloc] init];
+        lbl.text = msg;
+        lbl.textColor = UIColor.whiteColor;
+        lbl.font = [UIFont systemFontOfSize:13];
+        lbl.numberOfLines = 4;
+        [lbl sizeToFit];
+        CGSize ls = lbl.frame.size;
+        UIView *container = [[UIView alloc] initWithFrame:CGRectMake(20, 70, cw, ls.height + 18)];
+        container.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.88];
+        container.layer.cornerRadius = 12;
+        lbl.frame = CGRectMake(14, 9, MIN(ls.width, cw - 28), ls.height);
+        [container addSubview:lbl];
+        container.alpha = 0;
+        [window addSubview:container];
+        [UIView animateWithDuration:0.25 animations:^{ container.alpha = 1; }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [UIView animateWithDuration:0.3 animations:^{ container.alpha = 0; }
+                completion:^(BOOL f) { [container removeFromSuperview]; }];
+        });
+    });
+}
+
+#pragma mark - v2: 诊断模式（URL 路由诊断 + 控件树）
+
+static void AGWalkView(UIView *v, NSMutableString *out, int depth, int *count) {
+    if (!v || depth > 10 || *count > 150) return;
+    NSMutableString *line = [NSMutableString string];
+    for (int i = 0; i < depth; i++) [line appendString:@"  "];
+    [line appendFormat:@"%@", NSStringFromClass([v class])];
+    if ([v isKindOfClass:[UILabel class]])
+        [line appendFormat:@" [%@]", ((UILabel *)v).text ?: @""];
+    if ([v isKindOfClass:[UITableViewCell class]]) {
+        UITableViewCell *c = (UITableViewCell *)v;
+        [line appendFormat:@" [text=%@ detail=%@]", c.textLabel.text ?: @"", c.detailTextLabel.text ?: @""];
+    }
+    if ([v isKindOfClass:[UIButton class]])
+        [line appendFormat:@" <btn title=%@>", [((UIButton *)v) titleForState:UIControlStateNormal] ?: @""];
+    if ([v isKindOfClass:[UIControl class]])
+        [line appendFormat:@" <UIControl targets=%lu>", (unsigned long)[(UIControl *)v allTargets].count];
+    if (v.gestureRecognizers.count)
+        [line appendFormat:@" <%lu个手势>", (unsigned long)v.gestureRecognizers.count];
+    [out appendFormat:@"%@\n", line];
+    (*count)++;
+    for (UIView *s in v.subviews) AGWalkView(s, out, depth + 1, count);
+}
+
+static void AGDumpNavButtons(UIViewController *vc, NSMutableString *out) {
+    UINavigationItem *ni = vc.navigationItem;
+    if (!ni) return;
+    for (UIBarButtonItem *b in ni.rightBarButtonItems ?: @[])
+        [out appendFormat:@"[右按钮] title=%@ action=%@ target=%@\n",
+            b.title ?: @"(无)",
+            b.action ? NSStringFromSelector(b.action) : @"(无)",
+            b.target ? NSStringFromClass([(id)b.target class]) : @"(nil)"];
+    for (UIBarButtonItem *b in ni.leftBarButtonItems ?: @[])
+        [out appendFormat:@"[左按钮] title=%@ action=%@ target=%@\n",
+            b.title ?: @"(无)",
+            b.action ? NSStringFromSelector(b.action) : @"(无)",
+            b.target ? NSStringFromClass([(id)b.target class]) : @"(nil)"];
+}
+
+// 诊断：应用已注册的 URL scheme（决定快捷指令能否用 URL 打开）+ 当前页控件树
+static void AGDiag(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSMutableString *out = [NSMutableString string];
+        [out appendFormat:@"=== AG DIAG %@ ===\n", [NSDate date]];
+        id urlTypes = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleURLTypes"];
+        if (urlTypes) {
+            [out appendString:@"已注册 schemes: "];
+            for (NSDictionary *t in (NSArray *)urlTypes)
+                for (NSString *s in t[@"CFBundleURLSchemes"] ?: @[])
+                    [out appendFormat:@"%@ ", s];
+            [out appendString:@"\n"];
+        } else {
+            [out appendString:@"已注册 schemes: (无 CFBundleURLTypes —— 快捷指令无法用 URL 打开本 App，"
+                               "需要在 Info.plist 加 CFBundleURLTypes 注册 aemuloag)\n"];
+        }
+        UIViewController *top = AGTopViewController();
+        [out appendFormat:@"Top VC: %@\n", NSStringFromClass([top class])];
+        AGDumpNavButtons(top, out);
+        UIView *root = top.view ?: UIApplication.sharedApplication.keyWindow.rootViewController.view;
+        int count = 0;
+        AGWalkView(root, out, 0, &count);
+        [out appendFormat:@"(共 %u 项)\n", count];
+        [[UIPasteboard generalPasteboard] setString:out];
+        AGHud(@"诊断已复制到剪贴板");
+    });
+}
+
+#pragma mark - v2: 自动模拟指定卡（快捷指令核心流程）
+
+static UIViewController *AGHomeListVC(void) {
+    UIViewController *top = AGTopViewController();
+    if (!top) return nil;
+    NSString *cls = NSStringFromClass([top class]);
+    if ([cls containsString:@"HomeViewController"] || [cls containsString:@"TagList"]) return top;
+    return nil;
+}
+
+static UITableView *AGFindTableView(UIView *v) {
+    if ([v isKindOfClass:[UITableView class]]) return (UITableView *)v;
+    for (UIView *s in v.subviews) {
+        UITableView *r = AGFindTableView(s);
+        if (r) return r;
+    }
+    return nil;
+}
+
+// 遍历首页列表数据源，找到名字匹配的卡片行并触发 didSelectRow（进入详情页）
+static BOOL AGSelectTagRow(UIViewController *home, NSString *name) {
+    UITableView *tv = nil;
+    if ([home isKindOfClass:[UITableViewController class]])
+        tv = ((UITableViewController *)home).tableView;
+    if (!tv) tv = AGFindTableView(home.view);
+    if (!tv || !tv.dataSource || !tv.delegate) return NO;
+
+    id ds = tv.dataSource;
+    SEL nrow = @selector(tableView:numberOfRowsInSection:);
+    SEL cellAt = @selector(tableView:cellForRowAtIndexPath:);
+    if (![ds respondsToSelector:nrow] || ![ds respondsToSelector:cellAt]) return NO;
+    SEL dsel = @selector(tableView:didSelectRowAtIndexPath:);
+    if (![tv.delegate respondsToSelector:dsel]) return NO;
+
+    NSInteger sections = 1;
+    SEL nsec = @selector(numberOfSectionsInTableView:);
+    if ([ds respondsToSelector:nsec]) sections = [(id)ds numberOfSectionsInTableView:tv];
+
+    for (NSInteger s = 0; s < sections; s++) {
+        NSInteger rows = [(id)ds tableView:tv numberOfRowsInSection:s];
+        for (NSInteger r = 0; r < rows; r++) {
+            NSIndexPath *ip = [NSIndexPath indexPathForRow:r inSection:s];
+            UITableViewCell *cell = [(id)ds tableView:tv cellForRowAtIndexPath:ip];
+            if (!cell) continue;
+            NSString *t = [NSString stringWithFormat:@"%@ %@",
+                cell.textLabel.text ?: @"", cell.detailTextLabel.text ?: @""];
+            if (name.length ? [t localizedCaseInsensitiveContainsString:name] : t.length) {
+                [(id)tv.delegate tableView:tv didSelectRowAtIndexPath:ip];
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+// 等详情页出现后点右上角 Emulate 按钮
+static void AGTapEmulate(NSString *name, int remaining) {
+    UIViewController *top = AGTopViewController();
+    NSString *cls = top ? NSStringFromClass([top class]) : @"";
+    BOOL stillHome = [cls containsString:@"HomeViewController"] || [cls containsString:@"TagList"];
+    if (stillHome || !top) {
+        if (remaining > 0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ AGTapEmulate(name, remaining - 1); });
+        } else {
+            AGHud(@"模拟失败：详情页没打开");
+        }
+        return;
+    }
+    // 详情页：找右上角 Emulate 按钮
+    UIBarButtonItem *target = nil;
+    for (UIBarButtonItem *b in top.navigationItem.rightBarButtonItems ?: @[]) {
+        NSString *t = (b.title ?: @"").lowercaseString;
+        if ([t containsString:@"emul"]) { target = b; break; }
+    }
+    if (!target && (top.navigationItem.rightBarButtonItem))
+        target = top.navigationItem.rightBarButtonItem;   // 只有一个右按钮就赌它
+    if (target && target.action) {
+        id tgt = target.target ?: top;
+        SEL sel = target.action;
+        if ([tgt respondsToSelector:sel]) {
+            void (*msg)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
+            msg(tgt, sel, target);
+            AGHud([NSString stringWithFormat:@"已开始模拟「%@」", name]);
+            return;
+        }
+    }
+    if (remaining > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ AGTapEmulate(name, remaining - 1); });
+    } else {
+        AGHud(@"详情页没找到 Emulate 按钮，请跑 diag 发剪贴板");
+        AGDiag();
+    }
+}
+
+static void AGEmulateFlow(NSString *name, int remaining) {
+    UIViewController *home = AGHomeListVC();
+    if (!home) {
+        if (remaining > 0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ AGEmulateFlow(name, remaining - 1); });
+        } else {
+            AGHud(@"模拟失败：请先打开 Aemulo 首页");
+        }
+        return;
+    }
+    if (AGSelectTagRow(home, name)) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ AGTapEmulate(name, 15); });
+    } else {
+        AGHud([NSString stringWithFormat:@"首页没找到「%@」", name]);
+        AGDiag();   // 列表结构诊断进剪贴板
+    }
+}
+
+#pragma mark - v2: URL 路由（拦截 application:openURL:options:）
+
+static IMP AGOrigOpenURLIMP = NULL;
+
+static BOOL AGMyOpenURL(id self, SEL _cmd, UIApplication *app, NSURL *url, NSDictionary *options) {
+    NSString *host = url.host.lowercaseString ?: @"";
+    // 不管 Aemulo 自己注册了什么 scheme，只要 host 是我们的令牌就接管；
+    // 其余 URL 全部透传给应用原逻辑
+    if ([host isEqualToString:@"diag"]) {
+        AGDiag();
+        return YES;
+    }
+    if ([host isEqualToString:@"emulate"]) {
+        NSString *name = @"";
+        for (NSString *pair in [url.query componentsSeparatedByString:@"&"]) {
+            if ([pair.lowercaseString hasPrefix:@"name="]) {
+                name = [pair substringFromIndex:5];
+                name = [name stringByRemovingPercentEncoding] ?: name;
+            }
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ AGEmulateFlow(name, 20); });
+        return YES;
+    }
+    if (AGOrigOpenURLIMP) {
+        return ((BOOL (*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))AGOrigOpenURLIMP)
+            (self, _cmd, app, url, options);
+    }
+    return YES;
+}
+
+static void (*AGOrigSetDelegate)(id, SEL, id);
+
+static void AGMySetDelegate(id self, SEL _cmd, id delegate) {
+    AGOrigSetDelegate(self, _cmd, delegate);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (!delegate) return;
+        SEL sel = @selector(application:openURL:options:);
+        Method m = class_getInstanceMethod([delegate class], sel);
+        if (m) AGOrigOpenURLIMP = method_setImplementation(m, (IMP)AGMyOpenURL);
+    });
+}
+
+
+#pragma mark - swizzle（改名入口）
 
 static void (*AGOrigViewDidLoad)(id, SEL);
 static void (*AGOrigViewDidAppear)(id, SEL, BOOL);
@@ -371,5 +639,12 @@ static void AGInit(void) {
     if (m2) {
         AGOrigViewDidAppear = (void *)method_getImplementation(m2);
         method_setImplementation(m2, (IMP)AGViewDidAppear);
+    }
+
+    // v2：拦 delegate 的 openURL，实现 aemuloag://emulate?name=xxx / aemuloag://diag
+    Method m3 = class_getInstanceMethod([UIApplication class], @selector(setDelegate:));
+    if (m3) {
+        AGOrigSetDelegate = (void (*)(id, SEL, id))method_getImplementation(m3);
+        method_setImplementation(m3, (IMP)AGMySetDelegate);
     }
 }
