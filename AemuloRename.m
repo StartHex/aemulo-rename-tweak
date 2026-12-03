@@ -618,7 +618,7 @@ static void AGRefreshQuickActions(void) {
                 localizedTitle:@"AG 诊断"
                 localizedSubtitle:nil
                 icon:[UIApplicationShortcutIcon iconWithType:
-                      UIApplicationShortcutIconTypeInfo]
+                      UIApplicationShortcutIconTypeBookmark]
                 userInfo:nil];
         [items addObject:diag];
         app.shortcutItems = items;
