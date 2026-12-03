@@ -479,7 +479,11 @@ static BOOL AGSelectTagRow(UIViewController *home, NSString *name) {
                 cell.textLabel.text ?: @"", cell.detailTextLabel.text ?: @""];
             AGCollectLabels(cell.contentView, t);
             if (name.length ? [t localizedCaseInsensitiveContainsString:name] : t.length) {
-                [(id)tv.delegate tableView:tv didSelectRowAtIndexPath:ip];
+                @try {
+                    [(id)tv.delegate tableView:tv didSelectRowAtIndexPath:ip];
+                } @catch (NSException *e) {
+                    NSLog(@"[AemuloRename] didSelectRow failed: %@", e);
+                }
                 return YES;
             }
         }
@@ -513,9 +517,13 @@ static void AGTapEmulate(NSString *name, int remaining) {
         id tgt = target.target ?: top;
         SEL sel = target.action;
         if ([tgt respondsToSelector:sel]) {
-            void (*msg)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
-            msg(tgt, sel, target);
-            AGHud([NSString stringWithFormat:@"已开始模拟「%@」", name]);
+            @try {
+                void (*msg)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
+                msg(tgt, sel, target);
+                AGHud([NSString stringWithFormat:@"已开始模拟「%@」", name]);
+            } @catch (NSException *e) {
+                NSLog(@"[AemuloRename] emulate action failed: %@", e);
+            }
             return;
         }
     }
@@ -559,30 +567,40 @@ static void AGEmulateFlow(NSString *name, int remaining) {
 static IMP AGOrigOpenURLIMP = NULL;
 
 static BOOL AGMyOpenURL(id self, SEL _cmd, UIApplication *app, NSURL *url, NSDictionary *options) {
+    // v5 关键修复：先让应用自己的 openURL 逻辑完整跑完（冷启动时应用靠它初始化），
+    // 再处理我们的 host。v4 直接 return YES 跳过原逻辑 → 冷启动半初始化 → 闪退。
+    BOOL origResult = YES;
+    if (AGOrigOpenURLIMP) {
+        origResult = ((BOOL (*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))
+                      AGOrigOpenURLIMP)(self, _cmd, app, url, options);
+    }
+
     NSString *host = url.host.lowercaseString ?: @"";
-    // 不管 Aemulo 自己注册了什么 scheme，只要 host 是我们的令牌就接管；
-    // 其余 URL 全部透传给应用原逻辑
+    // 不管 Aemulo 自己注册了什么 scheme，只要 host 是我们的令牌就走我们的流程
     if ([host isEqualToString:@"diag"]) {
-        AGDiag();
-        return YES;
+        @try {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ @try { AGDiag(); } @catch (NSException *e) {} });
+        } @catch (NSException *e) {}
+        return origResult;
     }
     if ([host isEqualToString:@"emulate"]) {
         NSString *name = @"";
-        for (NSString *pair in [url.query componentsSeparatedByString:@"&"]) {
-            if ([pair.lowercaseString hasPrefix:@"name="]) {
-                name = [pair substringFromIndex:5];
-                name = [name stringByRemovingPercentEncoding] ?: name;
+        @try {
+            for (NSString *pair in [url.query componentsSeparatedByString:@"&"]) {
+                if ([pair.lowercaseString hasPrefix:@"name="]) {
+                    name = [pair substringFromIndex:5];
+                    name = [name stringByRemovingPercentEncoding] ?: name;
+                }
             }
-        }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ AGEmulateFlow(name, 20); });
-        return YES;
+        } @catch (NSException *e) {}
+        // 冷启动要等 UI/数据就绪，1.8 秒后再起流程（内部自带轮询）
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(),
+                       ^{ @try { AGEmulateFlow(name, 20); } @catch (NSException *e) {} });
+        return origResult;
     }
-    if (AGOrigOpenURLIMP) {
-        return ((BOOL (*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))AGOrigOpenURLIMP)
-            (self, _cmd, app, url, options);
-    }
-    return YES;
+    return origResult;
 }
 
 static void (*AGOrigSetDelegate)(id, SEL, id);
