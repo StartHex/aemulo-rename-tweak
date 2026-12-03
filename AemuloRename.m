@@ -28,8 +28,12 @@ static void AGHud(NSString *msg);
 static void AGHookShortcutOnDelegate(id delegate);
 static void AGRefreshQuickActions(void);
 
+// v7 前向声明
+static BOOL AGURLHookInstalled = NO;
+static NSString *AGLastCrashSummary(void);
+
 // 版本标记：CI 用它做硬断言，认版本别认文件大小
-static NSString *const kAGVer = @"AG_VER_V1";
+static NSString *const kAGVer = @"AG_VER_V1_v7";
 
 static NSString *const kAGGroupID = @"group.amywhile.aemulo";
 static NSString *const kAGDBName = @"TagDatabase.sqlite3";
@@ -395,6 +399,10 @@ static void AGDiag(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSMutableString *out = [NSMutableString string];
         [out appendFormat:@"=== AG DIAG %@ ===\n", [NSDate date]];
+        [out appendFormat:@"插件版本: %@   openURL hook: %@\n",
+            kAGVer, AGURLHookInstalled ? @"已安装" : @"未安装"];
+        NSString *lc = AGLastCrashSummary();
+        if (lc) [out appendFormat:@"上次异常: %@\n", lc];
         id urlTypes = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleURLTypes"];
         if (urlTypes) {
             [out appendString:@"已注册 schemes: "];
@@ -562,27 +570,52 @@ static void AGEmulateFlow(NSString *name, int remaining) {
                    dispatch_get_main_queue(), ^{ AGTapEmulate(name, 15); });
 }
 
-#pragma mark - v2: URL 路由（拦截 application:openURL:options:）
+#pragma mark - v7: 未捕获异常捕获（UIKit 抛异常杀进程前把原因写进 App Group，diag 可读）
+
+static NSString *AGCrashLogPath(void) {
+    NSString *db = AGDatabasePath();
+    if (db) return [[db stringByDeletingLastPathComponent]
+                    stringByAppendingPathComponent:@"AGCrash.txt"];
+    return [NSTemporaryDirectory() stringByAppendingPathComponent:@"AGCrash.txt"];
+}
+
+static void AGUncaughtHandler(NSException *e) {
+    @try {
+        NSString *txt = [NSString stringWithFormat:@"%@\n%@\n%@\n--- stack ---\n%@",
+                         [NSDate date], e.name,
+                         e.reason ?: @"(no reason)",
+                         [e.callStackSymbols componentsJoinedByString:@"\n"]];
+        [txt writeToFile:AGCrashLogPath() atomically:YES
+                encoding:NSUTF8StringEncoding error:NULL];
+    } @catch (NSException *ignored) {}
+}
+
+static NSString *AGLastCrashSummary(void) {
+    NSString *txt = [NSString stringWithContentsOfFile:AGCrashLogPath()
+                                              encoding:NSUTF8StringEncoding error:NULL];
+    if (!txt.length) return nil;
+    NSArray *lines = [txt componentsSeparatedByCharactersInSet:
+                      [NSCharacterSet newlineCharacterSet]];
+    if (lines.count >= 3)
+        return [NSString stringWithFormat:@"%@ | %@", lines[1] ?: @"", lines[2] ?: @""];
+    return [txt substringToIndex:MIN((NSUInteger)200, txt.length)];
+}
+
+#pragma mark - v7: URL 路由（completionHandler 变体 + options 变体 + scene 兜底）
 
 static IMP AGOrigOpenURLIMP = NULL;
+static IMP AGOrigOpenURLCHIMP = NULL;
 
-static BOOL AGMyOpenURL(id self, SEL _cmd, UIApplication *app, NSURL *url, NSDictionary *options) {
-    // v5 关键修复：先让应用自己的 openURL 逻辑完整跑完（冷启动时应用靠它初始化），
-    // 再处理我们的 host。v4 直接 return YES 跳过原逻辑 → 冷启动半初始化 → 闪退。
-    BOOL origResult = YES;
-    if (AGOrigOpenURLIMP) {
-        origResult = ((BOOL (*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))
-                      AGOrigOpenURLIMP)(self, _cmd, app, url, options);
-    }
-
+// host 路由：diag / emulate（两个 openURL 入口共用）
+static void AGRouteURL(NSURL *url) {
     NSString *host = url.host.lowercaseString ?: @"";
-    // 不管 Aemulo 自己注册了什么 scheme，只要 host 是我们的令牌就走我们的流程
     if ([host isEqualToString:@"diag"]) {
         @try {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ @try { AGDiag(); } @catch (NSException *e) {} });
+                           dispatch_get_main_queue(),
+                           ^{ @try { AGDiag(); } @catch (NSException *e) {} });
         } @catch (NSException *e) {}
-        return origResult;
+        return;
     }
     if ([host isEqualToString:@"emulate"]) {
         NSString *name = @"";
@@ -598,33 +631,109 @@ static BOOL AGMyOpenURL(id self, SEL _cmd, UIApplication *app, NSURL *url, NSDic
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(),
                        ^{ @try { AGEmulateFlow(name, 20); } @catch (NSException *e) {} });
-        return origResult;
+        return;
     }
+}
+
+// options 变体（无 completion）
+static BOOL AGMyOpenURL(id self, SEL _cmd, UIApplication *app, NSURL *url, NSDictionary *options) {
+    // 先让应用自己的 openURL 逻辑完整跑完（冷启动时应用靠它初始化），再处理我们的 host
+    BOOL origResult = YES;
+    if (AGOrigOpenURLIMP) {
+        origResult = ((BOOL (*)(id, SEL, UIApplication *, NSURL *, NSDictionary *))
+                      AGOrigOpenURLIMP)(self, _cmd, app, url, options);
+    }
+    AGRouteURL(url);
     return origResult;
 }
 
-static void (*AGOrigSetDelegate)(id, SEL, id);
+// completionHandler 变体：UIKit 解析冷启动 URL 优先找这个；
+// 我们补方法时 completion 必须调，否则 UIKit 抛同样的异常
+static BOOL AGMyOpenURLCH(id self, SEL _cmd, UIApplication *app, NSURL *url,
+                          NSDictionary *options, void (^completion)(BOOL)) {
+    BOOL origResult = YES;
+    if (AGOrigOpenURLCHIMP) {
+        // 原实现存在时由它负责调 completion
+        origResult = ((BOOL (*)(id, SEL, UIApplication *, NSURL *, NSDictionary *,
+                                void (^)(BOOL)))AGOrigOpenURLCHIMP)
+                     (self, _cmd, app, url, options, completion);
+    } else if (completion) {
+        completion(YES);
+    }
+    AGRouteURL(url);
+    return origResult;
+}
 
-static void AGMySetDelegate(id self, SEL _cmd, id delegate) {
-    AGOrigSetDelegate(self, _cmd, delegate);
+// URL 处理器统一安装（幂等，可多处触发）
+static void AGHookURLHandlers(id delegate) {
+    if (!delegate) return;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        if (!delegate) return;
+        Class cls = [delegate class];
+        // UIKit 解析顺序：completionHandler 变体 > options 变体 > sourceApplication 变体
+        SEL selCH = @selector(application:openURL:options:completionHandler:);
+        Method mCH = class_getInstanceMethod(cls, selCH);
+        if (mCH) {
+            AGOrigOpenURLCHIMP = method_getImplementation(mCH);
+            method_setImplementation(mCH, (IMP)AGMyOpenURLCH);
+        } else {
+            class_addMethod(cls, selCH, (IMP)AGMyOpenURLCH, "B@:@@@@?");
+        }
         SEL sel = @selector(application:openURL:options:);
-        Method m = class_getInstanceMethod([delegate class], sel);
+        Method m = class_getInstanceMethod(cls, sel);
         if (m) {
-            // 应用自己实现了 openURL：替换并在我们的 host 处理完后回放原逻辑
             AGOrigOpenURLIMP = method_getImplementation(m);
             method_setImplementation(m, (IMP)AGMyOpenURL);
         } else {
-            // v6 关键修复：应用完全没实现 openURL 处理。
-            // 注册 scheme 后系统送 URL 动作过来，UIKit 找不到任何处理者
-            // 直接抛 NSInternalInconsistencyException → 闪退（两份 .ips 证实）。
-            // 给 delegate 类补一个处理方法，既是崩溃修复，也让 URL 路由真正生效。
-            class_addMethod([delegate class], sel, (IMP)AGMyOpenURL, "B@:@@@");
+            class_addMethod(cls, sel, (IMP)AGMyOpenURL, "B@:@@@");
         }
-        // v3：挂 Quick Action 分发（长按图标触发模拟/诊断，无需注册 scheme）
-        AGHookShortcutOnDelegate(delegate);
+        AGURLHookInstalled = YES;
+        NSLog(@"[AemuloRename] v7 openURL handlers installed on %@", NSStringFromClass(cls));
+    });
+}
+
+// setDelegate: 公共入口
+static void (*AGOrigSetDelegate)(id, SEL, id);
+static void AGMySetDelegate(id self, SEL _cmd, id delegate) {
+    AGOrigSetDelegate(self, _cmd, delegate);
+    AGHookURLHandlers(delegate);
+    AGHookShortcutOnDelegate(delegate);
+}
+
+// 私有 _setDelegate: 入口（iOS 17 UIKit 初始化时可能走这个）
+static void (*AGOrigPrivSetDelegate)(id, SEL, id);
+static void AGMyPrivSetDelegate(id self, SEL _cmd, id delegate) {
+    AGOrigPrivSetDelegate(self, _cmd, delegate);
+    AGHookURLHandlers(delegate);
+    AGHookShortcutOnDelegate(delegate);
+}
+
+// Scene 兜底：scene-based 应用的 URL 会路由到 scene delegate 的 scene:openURLContexts:
+static void (*AGOrigSceneSetDelegate)(id, SEL, id);
+static IMP AGOrigSceneOpenURLIMP = NULL;
+
+static void AGMySceneOpenURLContexts(id self, SEL _cmd, id scene, NSSet *ctxs) {
+    if (AGOrigSceneOpenURLIMP)
+        ((void (*)(id, SEL, id, NSSet *))AGOrigSceneOpenURLIMP)(self, _cmd, scene, ctxs);
+    for (UIOpenURLContext *c in ctxs) {
+        @try { AGRouteURL(c.URL); } @catch (NSException *e) {}
+    }
+}
+
+static void AGMySceneSetDelegate(id self, SEL _cmd, id delegate) {
+    AGOrigSceneSetDelegate(self, _cmd, delegate);
+    if (!delegate) return;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        Class cls = [delegate class];
+        SEL sel = @selector(scene:openURLContexts:);
+        Method m = class_getInstanceMethod(cls, sel);
+        if (m) {
+            AGOrigSceneOpenURLIMP = method_getImplementation(m);
+            method_setImplementation(m, (IMP)AGMySceneOpenURLContexts);
+        } else {
+            class_addMethod(cls, sel, (IMP)AGMySceneOpenURLContexts, "v@:@@@");
+        }
     });
 }
 
@@ -715,23 +824,28 @@ static BOOL AGMyDidFinish(id self, SEL _cmd, UIApplication *app, NSDictionary *o
 
 static void AGHookShortcutOnDelegate(id delegate) {
     if (!delegate) return;
-    Class cls = [delegate class];
-    SEL sel1 = @selector(application:performActionForShortcutItem:completionHandler:);
-    Method m1 = class_getInstanceMethod(cls, sel1);
-    if (m1) {
-        AGOrigPerformActionIMP = method_getImplementation(m1);
-        method_setImplementation(m1, (IMP)AGMyPerformAction);
-    } else {
-        class_addMethod(cls, sel1, (IMP)AGMyPerformAction, "v@:@@@?");
-    }
-    SEL sel2 = @selector(application:didFinishLaunchingWithOptions:);
-    Method m2 = class_getInstanceMethod(cls, sel2);
-    if (m2) {
-        AGOrigDidFinishIMP = method_getImplementation(m2);
-        method_setImplementation(m2, (IMP)AGMyDidFinish);
-    } else {
-        class_addMethod(cls, sel2, (IMP)AGMyDidFinish, "B@:@@@");
-    }
+    // v7：setDelegate: 和 _setDelegate: 两个入口都会调这里，必须幂等
+    // （否则第二次会把 orig IMP 覆盖成自己的包装 → 无限递归）
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cls = [delegate class];
+        SEL sel1 = @selector(application:performActionForShortcutItem:completionHandler:);
+        Method m1 = class_getInstanceMethod(cls, sel1);
+        if (m1) {
+            AGOrigPerformActionIMP = method_getImplementation(m1);
+            method_setImplementation(m1, (IMP)AGMyPerformAction);
+        } else {
+            class_addMethod(cls, sel1, (IMP)AGMyPerformAction, "v@:@@@?");
+        }
+        SEL sel2 = @selector(application:didFinishLaunchingWithOptions:);
+        Method m2 = class_getInstanceMethod(cls, sel2);
+        if (m2) {
+            AGOrigDidFinishIMP = method_getImplementation(m2);
+            method_setImplementation(m2, (IMP)AGMyDidFinish);
+        } else {
+            class_addMethod(cls, sel2, (IMP)AGMyDidFinish, "B@:@@@");
+        }
+    });
 }
 
 
@@ -750,6 +864,10 @@ static BOOL AGIsTagListController(UIViewController *vc) {
 
 static void AGInstallEntry(UIViewController *vc) {
     if (!AGIsTagListController(vc)) return;
+
+    // v7 兜底：即使 setDelegate:/_setDelegate: 钩子路径都没触发，
+    // 首页出现时也把 URL 处理器装上（dispatch_once 幂等，装过就跳过）
+    AGHookURLHandlers(UIApplication.sharedApplication.delegate);
 
     // 每次出现都检查一遍：App 自己可能在 viewWillAppear 里重设 rightBarButtonItems
     NSArray *existing = vc.navigationItem.rightBarButtonItems ?: @[];
@@ -812,4 +930,19 @@ static void AGInit(void) {
         AGOrigSetDelegate = (void (*)(id, SEL, id))method_getImplementation(m3);
         method_setImplementation(m3, (IMP)AGMySetDelegate);
     }
+    // v7：私有 _setDelegate:（iOS 17 UIKit 初始化可能走这个，v6 只钩公共入口疑似漏网）
+    SEL privSel = NSSelectorFromString(@"_setDelegate:");
+    Method m4 = class_getInstanceMethod([UIApplication class], privSel);
+    if (m4) {
+        AGOrigPrivSetDelegate = (void (*)(id, SEL, id))method_getImplementation(m4);
+        method_setImplementation(m4, (IMP)AGMyPrivSetDelegate);
+    }
+    // v7：scene delegate 兜底（scene-based 应用 URL 走 scene:openURLContexts:）
+    Method m5 = class_getInstanceMethod([UIScene class], @selector(setDelegate:));
+    if (m5) {
+        AGOrigSceneSetDelegate = (void (*)(id, SEL, id))method_getImplementation(m5);
+        method_setImplementation(m5, (IMP)AGMySceneSetDelegate);
+    }
+    // v7：未捕获异常捕获——下次再崩，diag 直接给出真实异常原因
+    NSSetUncaughtExceptionHandler(AGUncaughtHandler);
 }
