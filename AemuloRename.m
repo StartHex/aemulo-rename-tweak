@@ -13,7 +13,16 @@
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <sqlite3.h>
+
+// 前向声明（v2 各函数与入口类被列表页提前引用）
+@interface AGRenamEntry : NSObject
++ (instancetype)shared;
+- (void)runDiag;
+@end
+static void AGDiag(void);
+static void AGHud(NSString *msg);
 
 // 版本标记：CI 用它做硬断言，认版本别认文件大小
 static NSString *const kAGVer = @"AG_VER_V1";
@@ -254,13 +263,6 @@ static BOOL AGRenameCard(NSString *dbPath, NSString *table, NSString *uuid, NSSt
 @end
 
 #pragma mark - 入口
-
-@interface AGRenamEntry : NSObject
-+ (instancetype)shared;
-- (void)open;
-- (void)runDiag;
-- (void)handleLongPress:(UILongPressGestureRecognizer *)g;
-@end
 
 static UIViewController *AGTopViewController(void) {
     UIWindow *key = nil;
