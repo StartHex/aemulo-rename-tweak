@@ -15,6 +15,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <sqlite3.h>
+#import <dlfcn.h>
 
 // 前向声明（v2 各函数与入口类被列表页提前引用）
 @interface AGRenamEntry : NSObject
@@ -23,6 +24,12 @@
 @end
 static void AGDiag(void);
 static void AGHud(NSString *msg);
+
+// v3 前向声明
+static void AGHookShortcutOnDelegate(id delegate);
+static void AGRefreshQuickActions(void);
+static void AGTryRegisterURLScheme(void);
+static NSString *AGSchemeRegResult;   // 自动注册结果，diag 里展示
 
 // 版本标记：CI 用它做硬断言，认版本别认文件大小
 static NSString *const kAGVer = @"AG_VER_V1";
@@ -404,6 +411,7 @@ static void AGDiag(void) {
         }
         UIViewController *top = AGTopViewController();
         [out appendFormat:@"Top VC: %@\n", NSStringFromClass([top class])];
+        [out appendFormat:@"自动注册: %@\n", AGSchemeRegResult ?: @"(未尝试)"];
         AGDumpNavButtons(top, out);
         UIView *root = top.view ?: UIApplication.sharedApplication.keyWindow.rootViewController.view;
         int count = 0;
@@ -571,7 +579,183 @@ static void AGMySetDelegate(id self, SEL _cmd, id delegate) {
         SEL sel = @selector(application:openURL:options:);
         Method m = class_getInstanceMethod([delegate class], sel);
         if (m) AGOrigOpenURLIMP = method_setImplementation(m, (IMP)AGMyOpenURL);
+        // v3：挂 Quick Action 分发（长按图标触发模拟/诊断，无需注册 scheme）
+        AGHookShortcutOnDelegate(delegate);
     });
+}
+
+
+#pragma mark - v3: 免注册触发（动态 Quick Action）+ 自动注册 scheme
+
+// 动态 Quick Action：长按 Aemulo 图标出现「模拟：卡名」菜单。
+// 不需要 Info.plist 注册任何东西，iOS 原生支持，重启 App 后仍在。
+static void AGRefreshQuickActions(void) {
+    @try {
+        UIApplication *app = [UIApplication sharedApplication];
+        if (!app) return;
+        NSString *db = AGDatabasePath();
+        if (!db) return;
+        NSArray *cards = AGLoadCards(db);
+        if (!cards.count) return;
+        NSMutableArray *items = [NSMutableArray array];
+        NSUInteger maxN = cards.count > 3 ? 3 : cards.count;   // 系统最多 4 个，留 1 给诊断
+        for (NSUInteger i = 0; i < maxN; i++) {
+            NSString *name = cards[i][@"name"];
+            if (!name.length) continue;
+            UIApplicationShortcutItem *it =
+                [[UIApplicationShortcutItem alloc]
+                    initWithType:[@"ag.emulate." stringByAppendingString:name]
+                    localizedTitle:[NSString stringWithFormat:@"模拟：%@", name]
+                    localizedSubtitle:@"Aemulo AG"
+                    icon:[UIApplicationShortcutIcon iconWithType:
+                          UIApplicationShortcutIconTypePlay]
+                    userInfo:@{@"name": name}];
+            [items addObject:it];
+        }
+        UIApplicationShortcutItem *diag =
+            [[UIApplicationShortcutItem alloc]
+                initWithType:@"ag.diag"
+                localizedTitle:@"AG 诊断"
+                localizedSubtitle:nil
+                icon:[UIApplicationShortcutIcon iconWithType:
+                      UIApplicationShortcutIconTypeInfo]
+                userInfo:nil];
+        [items addObject:diag];
+        app.shortcutItems = items;
+    } @catch (NSException *e) {
+        NSLog(@"[AemuloRename] quick actions failed: %@", e);
+    }
+}
+
+static void AGHandleShortcutType(NSString *type) {
+    if (!type.length) return;
+    if ([type isEqualToString:@"ag.diag"]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ AGDiag(); });
+        return;
+    }
+    if ([type hasPrefix:@"ag.emulate."]) {
+        NSString *name = [type substringFromIndex:[@"ag.emulate." length]];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ AGEmulateFlow(name, 20); });
+    }
+}
+
+// delegate 的 application:performActionForShortcutItem:completionHandler:
+static IMP AGOrigPerformActionIMP = NULL;
+static void AGMyPerformAction(id self, SEL _cmd, UIApplication *app,
+                              UIApplicationShortcutItem *item,
+                              void (^completion)(BOOL)) {
+    AGHandleShortcutType(item.type);
+    if (AGOrigPerformActionIMP) {
+        ((void (*)(id, SEL, UIApplication *, UIApplicationShortcutItem *,
+                   void (^)(BOOL)))AGOrigPerformActionIMP)
+            (self, _cmd, app, item, completion);
+    } else if (completion) {
+        completion(YES);
+    }
+}
+
+// 冷启动走 Quick Action 时，系统不回调 performActionForShortcutItem，
+// 而是把 item 放进 didFinishLaunchingWithOptions 里
+static IMP AGOrigDidFinishIMP = NULL;
+static BOOL AGMyDidFinish(id self, SEL _cmd, UIApplication *app, NSDictionary *opts) {
+    UIApplicationShortcutItem *it = opts[UIApplicationLaunchOptionsShortcutItemKey];
+    if (it) AGHandleShortcutType(it.type);
+    if (AGOrigDidFinishIMP) {
+        return ((BOOL (*)(id, SEL, UIApplication *, NSDictionary *))AGOrigDidFinishIMP)
+            (self, _cmd, app, opts);
+    }
+    return YES;
+}
+
+static void AGHookShortcutOnDelegate(id delegate) {
+    if (!delegate) return;
+    Class cls = [delegate class];
+    SEL sel1 = @selector(application:performActionForShortcutItem:completionHandler:);
+    Method m1 = class_getInstanceMethod(cls, sel1);
+    if (m1) {
+        AGOrigPerformActionIMP = method_getImplementation(m1);
+        method_setImplementation(m1, (IMP)AGMyPerformAction);
+    } else {
+        class_addMethod(cls, sel1, (IMP)AGMyPerformAction, "v@:@@@?");
+    }
+    SEL sel2 = @selector(application:didFinishLaunchingWithOptions:);
+    Method m2 = class_getInstanceMethod(cls, sel2);
+    if (m2) {
+        AGOrigDidFinishIMP = method_getImplementation(m2);
+        method_setImplementation(m2, (IMP)AGMyDidFinish);
+    } else {
+        class_addMethod(cls, sel2, (IMP)AGMyDidFinish, "B@:@@@");
+    }
+}
+
+// 尽力自动注册 aemuloag scheme：备份 Info.plist → 加 CFBundleURLTypes +
+// LSApplicationQueriesSchemes → 原子写回 → LSApplicationWorkspace 重新注册。
+// 任一步失败都不影响应用本体（备份留在 Info.plist.agbak）。
+static void AGTryRegisterURLScheme(void) {
+    if (!AGSchemeRegResult) AGSchemeRegResult = @"(未尝试)";
+    @try {
+        NSString *path = [[[NSBundle mainBundle] bundlePath]
+                          stringByAppendingPathComponent:@"Info.plist"];
+        NSMutableDictionary *info =
+            [NSMutableDictionary dictionaryWithContentsOfFile:path];
+        if (!info) { AGSchemeRegResult = @"Info.plist 读取失败"; return; }
+
+        // 已经注册过就直接跳过
+        for (NSDictionary *t in info[@"CFBundleURLTypes"] ?: @[]) {
+            if ([t[@"CFBundleURLSchemes"] containsObject:@"aemuloag"]) {
+                AGSchemeRegResult = @"scheme 已注册";
+                return;
+            }
+        }
+
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *bak = [path stringByAppendingString:@".agbak"];
+        [fm removeItemAtPath:bak error:NULL];
+        if (![fm copyItemAtPath:path toPath:bak error:NULL]) {
+            AGSchemeRegResult = @"bundle 备份失败（沙盒限制），改用长按图标 Quick Action";
+            return;
+        }
+
+        NSMutableArray *types =
+            [info[@"CFBundleURLTypes"] mutableCopy] ?: [NSMutableArray array];
+        NSMutableDictionary *e = [NSMutableDictionary dictionary];
+        e[@"CFBundleURLName"] = @"com.amywhile.aemulo.ag";
+        e[@"CFBundleURLSchemes"] = @[@"aemuloag"];
+        [types addObject:e];
+        info[@"CFBundleURLTypes"] = types;
+        // canOpenURL 要求调用方声明待查询 scheme，一并加上方便后续验证
+        NSMutableArray *q =
+            [info[@"LSApplicationQueriesSchemes"] mutableCopy] ?: [NSMutableArray array];
+        if (![q containsObject:@"aemuloag"]) [q addObject:@"aemuloag"];
+        info[@"LSApplicationQueriesSchemes"] = q;
+
+        if (![info writeToFile:path atomically:YES]) {
+            AGSchemeRegResult = @"Info.plist 写入失败（沙盒限制），改用长按图标 Quick Action";
+            return;
+        }
+
+        // 让 LaunchServices 重新注册本应用（TrollStore 应用无沙盒时通常能成）
+        dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices",
+               RTLD_LAZY);
+        BOOL regOK = NO;
+        Class LSWS = NSClassFromString(@"LSApplicationWorkspace");
+        if (LSWS) {
+            SEL d = NSSelectorFromString(@"defaultWorkspace");
+            if ([LSWS respondsToSelector:d])
+                regOK = ((BOOL (*)(id, SEL, id))objc_msgSend)
+                    (((id (*)(id, SEL))objc_msgSend)(LSWS, d),
+                     NSSelectorFromString(@"registerApplication:"),
+                     [NSURL fileURLWithPath:[[NSBundle mainBundle] bundlePath]]);
+        }
+        AGSchemeRegResult = regOK
+            ? @"已写入并注册，重开 App 后 Safari 输入 aemuloag://diag 验证"
+            : @"Info.plist 已写入，LS 注册未确认——注销或重启设备后生效，"
+              "无效就用 Filza 恢复 .agbak 再手动加";
+    } @catch (NSException *e) {
+        AGSchemeRegResult = [NSString stringWithFormat:@"注册异常: %@", e.reason ?: @""];
+    }
 }
 
 
@@ -604,6 +788,9 @@ static void AGInstallEntry(UIViewController *vc) {
     NSMutableArray *items = [NSMutableArray arrayWithArray:existing];
     [items insertObject:item atIndex:0];
     vc.navigationItem.rightBarButtonItems = items;
+
+    // v3：首页就绪时同步刷新动态 Quick Action（长按图标菜单）
+    AGRefreshQuickActions();
 
     // 兜底入口：窗口上双指长按，导航栏被藏起来时也能进
     UIWindow *win = vc.view.window;
@@ -649,4 +836,10 @@ static void AGInit(void) {
         AGOrigSetDelegate = (void (*)(id, SEL, id))method_getImplementation(m3);
         method_setImplementation(m3, (IMP)AGMySetDelegate);
     }
+
+    // v3：自动注册 aemuloag scheme（备份后写入，失败不影响应用）。
+    // 延后 2 秒跑，避开 App 冷启动高峰。
+    AGSchemeRegResult = @"(未尝试)";
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ AGTryRegisterURLScheme(); });
 }
